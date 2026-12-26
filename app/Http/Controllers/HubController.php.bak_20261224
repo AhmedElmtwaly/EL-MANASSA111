@@ -1,0 +1,1240 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Assignment;
+use App\Models\Lesson;
+use App\Models\Submission;
+use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+class HubController extends Controller
+{
+    public function dashboard()
+    {
+        $user = auth()->user();
+
+        if (($user->role ?? null) === 'teacher') {
+            return view('hub.teacher-dashboard', $this->buildTeacherPortalData($user->id));
+        }
+
+        if (($user->role ?? null) === 'parent') {
+            $data = $this->buildStudentPortalData($user->id);
+            return view('hub.parent-dashboard', $data);
+        }
+
+        $this->ensureStudent();
+        if ($redirect = $this->ensureStudentMatchesSelectedStage($user)) {
+            return $redirect;
+        }
+
+        $data = $this->buildStudentPortalData($user->id);
+        return view('hub.student-dashboard', $data);
+    }
+
+    public function studentLessons()
+    {
+        $this->ensureStudent();
+        $user = auth()->user();
+        if ($redirect = $this->ensureStudentMatchesSelectedStage($user)) {
+            return $redirect;
+        }
+
+        $data = $this->buildStudentPortalData($user->id);
+        return view('hub.student-lessons', $data);
+    }
+
+    public function studentAssignments()
+    {
+        $this->ensureStudent();
+        $user = auth()->user();
+        if ($redirect = $this->ensureStudentMatchesSelectedStage($user)) {
+            return $redirect;
+        }
+
+        $data = $this->buildStudentPortalData($user->id);
+        return view('hub.student-assignments', $data);
+    }
+
+    public function studentGrades()
+    {
+        $this->ensureStudent();
+        $user = auth()->user();
+        if ($redirect = $this->ensureStudentMatchesSelectedStage($user)) {
+            return $redirect;
+        }
+
+        $data = $this->buildStudentPortalData($user->id);
+        return view('hub.student-grades', $data);
+    }
+
+    public function submitAssignmentPdf(Request $request, $assignment)
+    {
+        $this->ensureStudent();
+
+        $request->validate([
+            'pdf_file' => ['required', 'file', 'mimes:pdf', 'max:10240'],
+            'notes' => ['nullable', 'string', 'max:1000'],
+        ], [
+            'pdf_file.required' => 'يرجى اختيار ملف PDF قبل التسليم.',
+            'pdf_file.mimes' => 'يُسمح برفع ملفات بصيغة PDF فقط.',
+            'pdf_file.max' => 'الحد الأقصى لحجم ملف الـ PDF هو 10 ميجابايت.',
+        ]);
+
+        $path = $request->file('pdf_file')->store('submissions/pdfs', 'public');
+        $userId = (int) auth()->id();
+
+        $assignmentObj = (is_numeric($assignment) && Schema::hasTable('assignments'))
+            ? Assignment::find((int) $assignment)
+            : null;
+        $sessionTitle = $assignmentObj->title ?? ('تاسك #' . $assignment);
+        $maxScore = (float) ($assignmentObj->max_score ?? 20);
+        if ($maxScore <= 0) {
+            $maxScore = 20;
+        }
+
+        if (Schema::hasTable('submissions')) {
+            $assignmentId = $assignmentObj ? (int) $assignmentObj->id : null;
+
+            $payload = [
+                'student_id' => $userId,
+                'assignment_id' => $assignmentId,
+                'file_path' => $path,
+                'submitted_at' => now(),
+            ];
+
+            if (Schema::hasColumn('submissions', 'title')) {
+                $payload['title'] = $sessionTitle;
+            }
+            if (Schema::hasColumn('submissions', 'max_score')) {
+                $payload['max_score'] = $maxScore;
+            }
+            if (Schema::hasColumn('submissions', 'notes')) {
+                $payload['notes'] = $request->input('notes');
+            }
+            if (Schema::hasColumn('submissions', 'status')) {
+                $payload['status'] = $this->resolveSafeSubmissionStatus();
+            }
+            if (Schema::hasColumn('submissions', 'attendance_status')) {
+                $payload['attendance_status'] = 'present';
+            }
+
+            Submission::create($payload);
+        }
+
+        if (Schema::hasTable('attendances')) {
+            $today = now()->toDateString();
+            $match = ['student_id' => $userId];
+            $values = [
+                'status' => 'حاضر',
+                'note' => 'تم تسجيل الحضور تلقائياً عند تسليم التاسك',
+                'updated_at' => now(),
+            ];
+
+            if (Schema::hasColumn('attendances', 'session_name')) {
+                $match['session_name'] = $sessionTitle;
+            } elseif (Schema::hasColumn('attendances', 'session')) {
+                $match['session'] = $sessionTitle;
+            }
+
+            if (Schema::hasColumn('attendances', 'attendance_date')) {
+                $match['attendance_date'] = $today;
+            } elseif (Schema::hasColumn('attendances', 'date')) {
+                $match['date'] = $today;
+            }
+
+            $existing = DB::table('attendances')->where($match)->first();
+            if ($existing) {
+                DB::table('attendances')->where('id', $existing->id)->update($values);
+            } else {
+                DB::table('attendances')->insert(array_merge($match, $values, ['created_at' => now()]));
+            }
+        }
+
+        $studentName = auth()->user()->name ?? 'طالب';
+        $this->notifyTeachers(
+            'تسليم تاسك جديد (PDF)',
+            'قام الطالب ' . $studentName . ' بتسليم ملف PDF لتاسك (' . $sessionTitle . ') وتم تسجيل حضوره.',
+            'submission',
+            route('dashboard')
+        );
+
+        foreach ($this->resolveLinkedParentIds($userId) as $parentId) {
+            $this->pushNotification(
+                $parentId,
+                'تسليم تاسك وتسجيل حضور',
+                'قام الطالب ' . $studentName . ' بتسليم تاسك (' . $sessionTitle . ') وتم تسجيل حضوره تلقائياً.',
+                'attendance',
+                route('dashboard')
+            );
+        }
+
+        return back()->with('success', 'تم تسليم التاسك كملف PDF بنجاح وتم تسجيل حضورك تلقائياً.');
+    }
+
+    public function submitImprovementTaskPdf(Request $request, $taskId)
+    {
+        $this->ensureStudent();
+
+        $request->validate([
+            'improvement_pdf' => ['required', 'file', 'mimes:pdf', 'max:10240'],
+            'reflection' => ['nullable', 'string', 'max:1000'],
+        ], [
+            'improvement_pdf.required' => 'يرجى إرفاق ملف PDF الخاص بتاسك التحسين.',
+            'improvement_pdf.mimes' => 'يجب أن يكون ملف التحسين بصيغة PDF فقط.',
+            'improvement_pdf.max' => 'الحد الأقصى لحجم الملف 10 ميجابايت.',
+        ]);
+
+        $path = $request->file('improvement_pdf')->store('submissions/improvement-pdfs', 'public');
+        $userId = (int) auth()->id();
+        $stored = session()->get("improvement_submissions_{$userId}", []);
+        $stored[$taskId] = [
+            'file_path' => $path,
+            'file_name' => $request->file('improvement_pdf')->getClientOriginalName(),
+            'reflection' => $request->input('reflection'),
+            'submitted_at' => now()->format('Y-m-d H:i'),
+        ];
+        session()->put("improvement_submissions_{$userId}", $stored);
+
+        $studentName = auth()->user()->name ?? 'طالب';
+        $this->notifyTeachers(
+            'تسليم تاسك تحسين مستوى (PDF)',
+            'قام الطالب ' . $studentName . ' بتسليم تاسك التحسين (' . $taskId . ') بصيغة PDF.',
+            'improvement',
+            route('dashboard')
+        );
+
+        return back()->with('success', 'تم تسليم تاسك تحسين المستوى (PDF) بنجاح، وسيتم احتسابه ضمن سجل تطويرك في الدورة.');
+    }
+
+    public function viewSubmissionPdf($submissionId)
+    {
+        abort_unless(Schema::hasTable('submissions'), 404);
+
+        $submission = Submission::findOrFail($submissionId);
+        $user = auth()->user();
+
+        $isOwner = (($user->role ?? null) === 'student') && ((int) $submission->student_id === (int) $user->id);
+        $isStaff = in_array($user->role ?? null, ['teacher', 'admin'], true);
+
+        abort_unless($isOwner || $isStaff, 403, 'غير مسموح لك بعرض هذا الملف.');
+
+        $relativePath = ltrim((string) ($submission->file_path ?? ''), '/');
+        if (str_starts_with($relativePath, 'public/')) {
+            $relativePath = substr($relativePath, 7);
+        }
+
+        $fullPath = storage_path('app/public/' . $relativePath);
+        abort_unless($relativePath !== '' && file_exists($fullPath), 404, 'ملف الـ PDF غير موجود على السيرفر.');
+
+        return response()->file($fullPath, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="submission-' . $submission->id . '.pdf"',
+        ]);
+    }
+
+    public function storeTeacherLesson(Request $request)
+    {
+        $this->ensureTeacher();
+
+        $validated = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'course_name' => ['nullable', 'string', 'max:255'],
+            'educational_stage' => ['nullable', 'string', 'max:50'],
+            'video_file' => ['required', 'file', 'mimetypes:video/mp4,video/webm,video/quicktime,video/x-msvideo,video/x-matroska', 'max:204800'],
+            'duration' => ['nullable', 'string', 'max:100'],
+            'description' => ['nullable', 'string', 'max:1000'],
+        ], [
+            'title.required' => 'عنوان الفيديو مطلوب.',
+            'video_file.required' => 'يرجى اختيار ملف الفيديو من جهازك قبل النشر.',
+            'video_file.mimetypes' => 'صيغة الفيديو غير مدعومة، يُفضل رفع ملف MP4 أو WebM أو MOV.',
+            'video_file.max' => 'الحد الأقصى لحجم ملف الفيديو هو 200 ميجابايت.',
+        ]);
+
+        $storedPath = $request->file('video_file')->store('lessons/videos', 'public');
+        $stageValue = trim((string) ($validated['educational_stage'] ?? ''));
+        if ($stageValue === '') {
+            $stageValue = trim((string) (session('teacher_active_stage') ?: (auth()->user()->educational_stage ?? '')));
+        }
+        $normalizedStage = $stageValue !== '' ? $this->normalizeStage($stageValue) : '';
+
+        if (Schema::hasTable('lessons')) {
+            $payload = [];
+            $ownerId = auth()->id() ?? 1;
+
+            foreach (['teacher_id', 'user_id', 'created_by'] as $col) {
+                if (Schema::hasColumn('lessons', $col)) {
+                    $payload[$col] = $ownerId;
+                }
+            }
+            if (Schema::hasColumn('lessons', 'title')) {
+                $payload['title'] = $validated['title'];
+            }
+            if (Schema::hasColumn('lessons', 'course_name')) {
+                $payload['course_name'] = $validated['course_name'] ?: 'الدورة التعليمية الرئيسية';
+            }
+            if (Schema::hasColumn('lessons', 'educational_stage')) {
+                $payload['educational_stage'] = $normalizedStage !== '' ? $normalizedStage : null;
+            }
+            if (Schema::hasColumn('lessons', 'video_path')) {
+                $payload['video_path'] = $storedPath;
+            } elseif (Schema::hasColumn('lessons', 'file_path')) {
+                $payload['file_path'] = $storedPath;
+            } elseif (Schema::hasColumn('lessons', 'video_url')) {
+                $payload['video_url'] = '/storage/' . $storedPath;
+            }
+            if (Schema::hasColumn('lessons', 'duration')) {
+                $payload['duration'] = $validated['duration'];
+            }
+            if (Schema::hasColumn('lessons', 'description')) {
+                $payload['description'] = $validated['description'] ?? '';
+            }
+            if (Schema::hasColumn('lessons', 'is_free')) {
+                $payload['is_free'] = true;
+            }
+            if (Schema::hasColumn('lessons', 'is_published')) {
+                $payload['is_published'] = true;
+            }
+
+            $lesson = new Lesson();
+            foreach ($payload as $col => $val) {
+                $lesson->setAttribute($col, $val);
+            }
+            $lesson->save();
+
+            $uploadedMap = session()->get('uploaded_lesson_videos', []);
+            $uploadedMap[(string) $lesson->id] = $storedPath;
+            session()->put('uploaded_lesson_videos', $uploadedMap);
+        }
+
+        $this->notifyApprovedStudents(
+            'فيديو شرح جديد متاح الآن',
+            'أضاف المعلم درساً جديداً بعنوان: ' . $validated['title'] . '.',
+            'lesson',
+            route('student.lessons'),
+            $normalizedStage !== '' ? $normalizedStage : null
+        );
+
+        return back()->with('success', 'تم رفع ملف فيديو الشرح بنجاح وسيظهر لطلاب المرحلة المحددة فقط.');
+    }
+
+    public function updateTeacherLesson(Request $request, $lessonId)
+    {
+        $this->ensureTeacher();
+
+        $validated = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'course_name' => ['nullable', 'string', 'max:255'],
+            'educational_stage' => ['nullable', 'string', 'max:50'],
+            'duration' => ['nullable', 'string', 'max:100'],
+            'description' => ['nullable', 'string', 'max:1000'],
+            'video_file' => ['nullable', 'file', 'mimetypes:video/mp4,video/webm,video/quicktime,video/x-msvideo,video/x-matroska', 'max:204800'],
+        ], [
+            'title.required' => 'عنوان الفيديو مطلوب.',
+            'video_file.mimetypes' => 'صيغة الفيديو غير مدعومة، يُفضل رفع ملف MP4 أو WebM أو MOV.',
+            'video_file.max' => 'الحد الأقصى لحجم ملف الفيديو هو 200 ميجابايت.',
+        ]);
+
+        if (Schema::hasTable('lessons')) {
+            $lesson = Lesson::findOrFail($lessonId);
+
+            if (Schema::hasColumn('lessons', 'title')) {
+                $lesson->title = $validated['title'];
+            }
+            if (Schema::hasColumn('lessons', 'course_name')) {
+                $lesson->course_name = $validated['course_name'] ?: 'الدورة التعليمية الرئيسية';
+            }
+            if (Schema::hasColumn('lessons', 'educational_stage') && array_key_exists('educational_stage', $validated)) {
+                $stageVal = trim((string) ($validated['educational_stage'] ?? ''));
+                $lesson->educational_stage = $stageVal !== '' ? $this->normalizeStage($stageVal) : null;
+            }
+            if (Schema::hasColumn('lessons', 'duration')) {
+                $lesson->duration = $validated['duration'];
+            }
+            if (Schema::hasColumn('lessons', 'description')) {
+                $lesson->description = $validated['description'] ?? '';
+            }
+
+            if ($request->hasFile('video_file')) {
+                $uploadedMap = session()->get('uploaded_lesson_videos', []);
+                $oldPath = data_get($lesson, 'video_path')
+                    ?: data_get($lesson, 'file_path')
+                    ?: ($uploadedMap[(string) $lesson->id] ?? null);
+
+                if (!empty($oldPath)) {
+                    $oldClean = ltrim(str_replace(['public/', 'storage/'], '', (string) $oldPath), '/');
+                    if ($oldClean !== '' && Storage::disk('public')->exists($oldClean)) {
+                        Storage::disk('public')->delete($oldClean);
+                    }
+                }
+
+                $newPath = $request->file('video_file')->store('lessons/videos', 'public');
+
+                if (Schema::hasColumn('lessons', 'video_path')) {
+                    $lesson->video_path = $newPath;
+                } elseif (Schema::hasColumn('lessons', 'file_path')) {
+                    $lesson->file_path = $newPath;
+                } elseif (Schema::hasColumn('lessons', 'video_url')) {
+                    $lesson->video_url = '/storage/' . $newPath;
+                }
+
+                $uploadedMap[(string) $lesson->id] = $newPath;
+                session()->put('uploaded_lesson_videos', $uploadedMap);
+            }
+
+            $lesson->save();
+        }
+
+        return back()->with('success', 'تم تحديث بيانات الفيديو بنجاح.');
+    }
+
+    public function deleteTeacherLesson($lessonId)
+    {
+        $this->ensureTeacher();
+
+        if (Schema::hasTable('lessons')) {
+            $lesson = Lesson::findOrFail($lessonId);
+            $uploadedMap = session()->get('uploaded_lesson_videos', []);
+            $key = (string) $lesson->id;
+
+            $oldPath = data_get($lesson, 'video_path')
+                ?: data_get($lesson, 'file_path')
+                ?: ($uploadedMap[$key] ?? null);
+
+            if (!empty($oldPath)) {
+                $clean = ltrim(str_replace(['public/', 'storage/'], '', (string) $oldPath), '/');
+                if ($clean !== '' && Storage::disk('public')->exists($clean)) {
+                    Storage::disk('public')->delete($clean);
+                }
+            }
+
+            unset($uploadedMap[$key]);
+            session()->put('uploaded_lesson_videos', $uploadedMap);
+
+            $lesson->delete();
+        }
+
+        return back()->with('success', 'تم حذف الفيديو والدرس بنجاح.');
+    }
+
+    public function markLessonWatched(Request $request, $lessonId)
+    {
+        $this->ensureStudent();
+
+        $studentId = (int) auth()->id();
+        $key = (string) $lessonId;
+        $nowStr = now()->format('Y-m-d H:i');
+
+        if (Schema::hasTable('lesson_views')) {
+            DB::table('lesson_views')->updateOrInsert(
+                ['student_id' => $studentId, 'lesson_id' => $key],
+                ['watched_at' => now(), 'updated_at' => now(), 'created_at' => now()]
+            );
+        }
+
+        $sessionViews = session()->get("watched_lessons_{$studentId}", []);
+        $sessionViews[$key] = $nowStr;
+        session()->put("watched_lessons_{$studentId}", $sessionViews);
+
+        if ($request->expectsJson()) {
+            return response()->json(['watched' => true, 'watched_at' => $nowStr]);
+        }
+
+        return back()->with('success', 'تم تسجيل أنك شاهدت الفيديو بنجاح.');
+    }
+
+    public function storeTeacherAssignment(Request $request)
+    {
+        $this->ensureTeacher();
+
+        $validated = $request->validate([
+            'title' => ['required', 'string', 'max:255'],
+            'course_name' => ['nullable', 'string', 'max:255'],
+            'educational_stage' => ['nullable', 'string', 'max:50'],
+            'due_date' => ['nullable', 'date'],
+            'max_score' => ['nullable', 'numeric', 'min:1', 'max:1000'],
+            'description' => ['nullable', 'string', 'max:1500'],
+        ], [
+            'title.required' => 'عنوان التاسك مطلوب.',
+        ]);
+
+        $stageValue = trim((string) ($validated['educational_stage'] ?? ''));
+        if ($stageValue === '') {
+            $stageValue = trim((string) (session('teacher_active_stage') ?: (auth()->user()->educational_stage ?? '')));
+        }
+        $normalizedStage = $stageValue !== '' ? $this->normalizeStage($stageValue) : '';
+
+        if (Schema::hasTable('assignments')) {
+            $payload = [];
+
+            if (Schema::hasColumn('assignments', 'teacher_id')) {
+                $payload['teacher_id'] = auth()->id();
+            }
+            if (Schema::hasColumn('assignments', 'title')) {
+                $payload['title'] = $validated['title'];
+            }
+            if (Schema::hasColumn('assignments', 'course_name')) {
+                $payload['course_name'] = $validated['course_name'] ?: 'الدورة التعليمية الرئيسية';
+            }
+            if (Schema::hasColumn('assignments', 'educational_stage')) {
+                $payload['educational_stage'] = $normalizedStage !== '' ? $normalizedStage : null;
+            }
+            if (Schema::hasColumn('assignments', 'description')) {
+                $payload['description'] = $validated['description'];
+            }
+            if (Schema::hasColumn('assignments', 'due_date')) {
+                $payload['due_date'] = $validated['due_date'];
+            }
+            if (Schema::hasColumn('assignments', 'max_score')) {
+                $payload['max_score'] = $validated['max_score'] ?? 20;
+            }
+
+            Assignment::create($payload);
+        }
+
+        $this->notifyApprovedStudents(
+            'تاسك جديد مطلوب تسليمه (PDF)',
+            'تم إضافة تاسك جديد بعنوان: ' . $validated['title'] . '.',
+            'assignment',
+            route('student.assignments'),
+            $normalizedStage !== '' ? $normalizedStage : null
+        );
+
+        return back()->with('success', 'تم إضافة التاسك للطلاب بنجاح وأصبح متاحاً للتسليم في لوحة الطالب.');
+    }
+
+    public function syncAttendanceFromTask($assignmentId)
+    {
+        $this->ensureTeacher();
+
+        $assignment = Schema::hasTable('assignments') ? Assignment::find($assignmentId) : null;
+        $sessionName = $assignment->title ?? ('تاسك #' . $assignmentId);
+        $today = now()->toDateString();
+
+        $students = User::where('role', 'student')->get();
+        $submittedIds = Schema::hasTable('submissions')
+            ? DB::table('submissions')->where('assignment_id', $assignmentId)->pluck('student_id')->map(fn ($id) => (int) $id)->all()
+            : [];
+
+        foreach ($students as $student) {
+            $isPresent = in_array((int) $student->id, $submittedIds, true);
+            $status = $isPresent ? 'حاضر' : 'غائب';
+
+            if (Schema::hasTable('attendances')) {
+                $row = [
+                    'student_id' => $student->id,
+                    'status' => $status,
+                    'note' => $isPresent ? 'تم التسجيل تلقائياً لتسليم التاسك' : 'لم يتم تسليم التاسك',
+                    'updated_at' => now(),
+                    'created_at' => now(),
+                ];
+                if (Schema::hasColumn('attendances', 'teacher_id')) {
+                    $row['teacher_id'] = auth()->id();
+                }
+                if (Schema::hasColumn('attendances', 'session_name')) {
+                    $row['session_name'] = $sessionName;
+                } elseif (Schema::hasColumn('attendances', 'session')) {
+                    $row['session'] = $sessionName;
+                }
+                if (Schema::hasColumn('attendances', 'attendance_date')) {
+                    $row['attendance_date'] = $today;
+                } elseif (Schema::hasColumn('attendances', 'date')) {
+                    $row['date'] = $today;
+                }
+                DB::table('attendances')->insert($row);
+            }
+        }
+
+        return back()->with('success', 'تمت مزامنة الحضور والغياب لتاسك (' . $sessionName . ') بناءً على التسليم.');
+    }
+
+    public function storeTeacherAttendance(Request $request)
+    {
+        $this->ensureTeacher();
+
+        $validated = $request->validate([
+            'student_id' => ['required', 'integer', 'exists:users,id'],
+            'session_name' => ['required', 'string', 'max:255'],
+            'attendance_date' => ['required', 'date'],
+            'status' => ['required', 'in:حاضر,متأخر,غائب'],
+            'note' => ['nullable', 'string', 'max:500'],
+        ], [
+            'student_id.required' => 'يرجى اختيار الطالب.',
+            'session_name.required' => 'اسم المحاضرة أو الحصة مطلوب.',
+            'attendance_date.required' => 'تاريخ الحضور مطلوب.',
+            'status.required' => 'يرجى تحديد حالة الحضور أو الغياب.',
+        ]);
+
+        if (Schema::hasTable('attendances')) {
+            $payload = [];
+
+            if (Schema::hasColumn('attendances', 'student_id')) {
+                $payload['student_id'] = (int) $validated['student_id'];
+            }
+            if (Schema::hasColumn('attendances', 'teacher_id')) {
+                $payload['teacher_id'] = auth()->id();
+            }
+            if (Schema::hasColumn('attendances', 'session_name')) {
+                $payload['session_name'] = $validated['session_name'];
+            } elseif (Schema::hasColumn('attendances', 'session')) {
+                $payload['session'] = $validated['session_name'];
+            }
+            if (Schema::hasColumn('attendances', 'attendance_date')) {
+                $payload['attendance_date'] = $validated['attendance_date'];
+            } elseif (Schema::hasColumn('attendances', 'date')) {
+                $payload['date'] = $validated['attendance_date'];
+            }
+            if (Schema::hasColumn('attendances', 'status')) {
+                $payload['status'] = $validated['status'];
+            }
+            if (Schema::hasColumn('attendances', 'note')) {
+                $payload['note'] = $validated['note'];
+            }
+
+            DB::table('attendances')->insert(array_merge($payload, [
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]));
+        } else {
+            $records = session()->get('teacher_attendance_records', []);
+            $records[] = [
+                'student_id' => (int) $validated['student_id'],
+                'session' => $validated['session_name'],
+                'date' => $validated['attendance_date'],
+                'status' => $validated['status'],
+                'note' => $validated['note'] ?: 'تم التسجيل بواسطة المعلم',
+            ];
+            session()->put('teacher_attendance_records', $records);
+        }
+
+        $studentId = (int) $validated['student_id'];
+        $this->pushNotification(
+            $studentId,
+            'تحديث سجل الحضور: ' . $validated['status'],
+            'تم تسجيل حالتك (' . $validated['status'] . ') في ' . $validated['session_name'] . ' بتاريخ ' . $validated['attendance_date'] . '.',
+            'attendance',
+            route('student.dashboard')
+        );
+
+        foreach ($this->resolveLinkedParentIds($studentId) as $parentId) {
+            $this->pushNotification(
+                $parentId,
+                'تحديث حضور الطالب: ' . $validated['status'],
+                'تم تسجيل حالة (' . $validated['status'] . ') في ' . $validated['session_name'] . ' بتاريخ ' . $validated['attendance_date'] . '.',
+                'attendance',
+                route('dashboard')
+            );
+        }
+
+        return back()->with('success', 'تم تسجيل حضور/غياب الطالب بنجاح وسيظهر في سجل حضور الطالب وولي الأمر.');
+    }
+
+    public function gradeSubmission(Request $request, $submissionId)
+    {
+        $this->ensureTeacher();
+
+        $validated = $request->validate([
+            'score' => ['required', 'numeric', 'min:0', 'max:1000'],
+            'max_score' => ['required', 'numeric', 'min:1', 'max:1000'],
+            'evaluation_title' => ['nullable', 'string', 'max:255'],
+            'teacher_feedback' => ['nullable', 'string', 'max:1000'],
+        ], [
+            'score.required' => 'يرجى إدخال درجة الطالب.',
+            'max_score.required' => 'يرجى إدخال الدرجة النهائية للتاسك.',
+        ]);
+
+        $targetStudentId = null;
+        $evalTitle = $validated['evaluation_title'] ?: 'تاسك دراسي';
+
+        if (Schema::hasTable('submissions')) {
+            $submission = Submission::findOrFail($submissionId);
+            $targetStudentId = (int) $submission->student_id;
+            $evalTitle = $validated['evaluation_title'] ?: ($submission->title ?? 'تاسك دراسي');
+            $updateData = [];
+
+            if (Schema::hasColumn('submissions', 'score')) {
+                $updateData['score'] = $validated['score'];
+            } elseif (Schema::hasColumn('submissions', 'grade')) {
+                $updateData['grade'] = $validated['score'];
+            }
+
+            if (Schema::hasColumn('submissions', 'max_score')) {
+                $updateData['max_score'] = $validated['max_score'];
+            }
+
+            if (!empty($validated['evaluation_title']) && Schema::hasColumn('submissions', 'title')) {
+                $updateData['title'] = $validated['evaluation_title'];
+            }
+
+            if (Schema::hasColumn('submissions', 'feedback')) {
+                $updateData['feedback'] = $validated['teacher_feedback'];
+            } elseif (Schema::hasColumn('submissions', 'notes') && !empty($validated['teacher_feedback'])) {
+                $updateData['notes'] = $validated['teacher_feedback'];
+            }
+
+            if (Schema::hasColumn('submissions', 'status')) {
+                $updateData['status'] = $this->resolveGradedStatus();
+            }
+
+            if (!empty($updateData)) {
+                $submission->update($updateData);
+            }
+        }
+
+        if ($targetStudentId) {
+            $msg = 'تم رصد درجتك (' . $validated['score'] . ' / ' . $validated['max_score'] . ') في (' . $evalTitle . ') بواسطة المعلم.';
+            $this->pushNotification(
+                $targetStudentId,
+                'تم رصد درجة وتقييم تاسك',
+                $msg,
+                'grade',
+                route('student.dashboard')
+            );
+
+            foreach ($this->resolveLinkedParentIds($targetStudentId) as $parentId) {
+                $this->pushNotification(
+                    $parentId,
+                    'رصد درجة جديدة للطالب',
+                    $msg,
+                    'grade',
+                    route('dashboard')
+                );
+            }
+        }
+
+        return back()->with('success', 'تم رصد الدرجة والتقييم بنجاح وسيظهر مباشرة عند الطالب وولي الأمر.');
+    }
+
+    public function submitPaymentProof(Request $request)
+    {
+        $this->ensureStudent();
+
+        $validated = $request->validate([
+            'payment_method' => ['required', 'in:InstaPay,Vodafone Cash'],
+            'month_label' => ['required', 'string', 'max:100'],
+            'paid_date' => ['required', 'date'],
+            'amount' => ['nullable', 'string', 'max:50'],
+            'reference_note' => ['nullable', 'string', 'max:255'],
+            'payment_screenshot' => ['required', 'file', 'mimes:jpg,jpeg,png,webp,pdf', 'max:10240'],
+        ], [
+            'payment_method.required' => 'يرجى اختيار وسيلة الدفع (InstaPay أو Vodafone Cash).',
+            'month_label.required' => 'يرجى اختيار الشهر المدفوع.',
+            'paid_date.required' => 'يرجى تحديد تاريخ الدفع.',
+            'payment_screenshot.required' => 'يرجى رفع سكرين شوت إثبات التحويل.',
+            'payment_screenshot.mimes' => 'يُسمح برفع الصور (JPG, PNG, WEBP) أو ملف PDF فقط.',
+        ]);
+
+        $student = auth()->user();
+        $monthLabel = trim($validated['month_label']);
+        $paidDate = Carbon::parse($validated['paid_date'])->format('Y-m-d');
+        $amount = trim((string) ($validated['amount'] ?? '300 ج.م')) ?: '300 ج.م';
+        $monthKey = match ($monthLabel) {
+            'أكتوبر 2026' => '2026-10',
+            'نوفمبر 2026' => '2026-11',
+            'ديسمبر 2026' => '2026-12',
+            default => Str::slug($monthLabel) ?: md5($monthLabel),
+        };
+
+        $path = $request->file('payment_screenshot')->store('payments/screenshots', 'public');
+        $summaryText = "تم دفع مصاريف شهر ({$monthLabel}) بقيمة ({$amount}) عبر ({$validated['payment_method']}) بتاريخ ({$paidDate}) للطالب ({$student->name}).";
+
+        if (Schema::hasTable('payment_proofs')) {
+            $proofRow = [
+                'student_id' => $student->id,
+                'method' => $validated['payment_method'],
+                'reference_note' => $validated['reference_note'] ?? null,
+                'status' => 'pending',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ];
+            if (Schema::hasColumn('payment_proofs', 'screenshot_path')) {
+                $proofRow['screenshot_path'] = $path;
+            } elseif (Schema::hasColumn('payment_proofs', 'image_path')) {
+                $proofRow['image_path'] = $path;
+            }
+            if (Schema::hasColumn('payment_proofs', 'month_label')) {
+                $proofRow['month_label'] = $monthLabel;
+            }
+            if (Schema::hasColumn('payment_proofs', 'paid_date')) {
+                $proofRow['paid_date'] = $paidDate;
+            }
+            DB::table('payment_proofs')->insert($proofRow);
+        }
+
+        if (Schema::hasTable('monthly_tuition_records')) {
+            $match = ['month_key' => $monthKey];
+            if (Schema::hasColumn('monthly_tuition_records', 'student_id')) {
+                $match['student_id'] = $student->id;
+            }
+            $existing = DB::table('monthly_tuition_records')->where($match)->first();
+            $tuitionRow = [
+                'month_label' => $monthLabel,
+                'amount' => $existing->amount ?? $amount,
+                'status' => 'paid',
+                'updated_at' => now(),
+                'created_at' => $existing->created_at ?? now(),
+            ];
+            if (Schema::hasColumn('monthly_tuition_records', 'student_id')) {
+                $tuitionRow['student_id'] = $student->id;
+            }
+            if (Schema::hasColumn('monthly_tuition_records', 'paid_at')) {
+                $tuitionRow['paid_at'] = $paidDate;
+            }
+            if (Schema::hasColumn('monthly_tuition_records', 'notes')) {
+                $tuitionRow['notes'] = "تم الدفع بتاريخ {$paidDate} عبر {$validated['payment_method']}";
+            }
+            DB::table('monthly_tuition_records')->updateOrInsert($match, $tuitionRow);
+        }
+
+        if (Schema::hasTable('parent_messages')) {
+            $msgRow = [
+                'subject' => "إشعار دفع مصاريف ({$monthLabel}) — تاريخ {$paidDate}",
+                'body' => $summaryText,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ];
+            if (Schema::hasColumn('parent_messages', 'student_id')) {
+                $msgRow['student_id'] = $student->id;
+            }
+            if (Schema::hasColumn('parent_messages', 'sender_role')) {
+                $msgRow['sender_role'] = 'student_payment';
+            }
+            DB::table('parent_messages')->insert($msgRow);
+        }
+
+        $this->notifyTeachers(
+            "دفع مصاريف شهر {$monthLabel} ({$paidDate})",
+            $summaryText . ' — وسيلة التحويل: ' . $validated['payment_method'] . '.',
+            'payment',
+            route('dashboard')
+        );
+
+        foreach ($this->resolveLinkedParentIds((int) $student->id) as $parentId) {
+            $this->pushNotification(
+                $parentId,
+                "إشعار دفع مصاريف شهر {$monthLabel}",
+                $summaryText,
+                'payment',
+                route('dashboard')
+            );
+        }
+
+        return back()->with('success', 'تم إرسال سكرين الدفع بنجاح وتم إشعار المعلم وولي الأمر.');
+    }
+
+    public function confirmPaymentProof($proofId)
+    {
+        $this->ensureTeacher();
+        abort_unless(Schema::hasTable('payment_proofs'), 404);
+
+        $proof = DB::table('payment_proofs')->where('id', $proofId)->first();
+        abort_unless($proof, 404);
+
+        DB::table('payment_proofs')->where('id', $proofId)->update([
+            'status' => 'confirmed',
+            'updated_at' => now(),
+        ]);
+
+        $studentId = (int) $proof->student_id;
+        $monthLabel = $proof->month_label ?? 'الشهر الحالي';
+
+        $this->pushNotification(
+            $studentId,
+            'تم تأكيد دفع المصاريف',
+            'قام المعلم بتأكيد إيصال دفع مصاريف (' . $monthLabel . ').',
+            'payment',
+            route('student.dashboard')
+        );
+
+        foreach ($this->resolveLinkedParentIds($studentId) as $parentId) {
+            $this->pushNotification(
+                $parentId,
+                'تم تأكيد دفع المصاريف',
+                'تم تأكيد دفع مصاريف (' . $monthLabel . ') للطالب.',
+                'payment',
+                route('dashboard')
+            );
+        }
+
+        return back()->with('success', 'تم تأكيد الدفع بنجاح.');
+    }
+
+    public function viewPaymentProof($proofId)
+    {
+        abort_unless(Schema::hasTable('payment_proofs'), 404);
+        $proof = DB::table('payment_proofs')->where('id', $proofId)->first();
+        abort_unless($proof, 404);
+
+        $user = auth()->user();
+        $isOwner = (($user->role ?? null) === 'student') && ((int) $proof->student_id === (int) $user->id);
+        $isStaff = in_array($user->role ?? null, ['teacher', 'admin'], true);
+        abort_unless($isOwner || $isStaff, 403);
+
+        $rawPath = $proof->screenshot_path ?? $proof->image_path ?? '';
+        $rel = ltrim((string) $rawPath, '/');
+        if (str_starts_with($rel, 'public/')) {
+            $rel = substr($rel, 7);
+        }
+        $full = storage_path('app/public/' . $rel);
+        abort_unless($rel !== '' && file_exists($full), 404);
+
+        return response()->file($full);
+    }
+
+    public function approveStudentAccount($studentId)
+    {
+        $this->ensureTeacher();
+        $student = User::where('role', 'student')->findOrFail($studentId);
+        if (Schema::hasColumn('users', 'is_approved')) {
+            $student->is_approved = true;
+            $student->save();
+        }
+        return back()->with('success', 'تم قبول حساب الطالب ' . $student->name . '.');
+    }
+
+    public function rejectStudentAccount($studentId)
+    {
+        $this->ensureTeacher();
+        $student = User::where('role', 'student')->findOrFail($studentId);
+        if (Schema::hasColumn('users', 'is_approved')) {
+            $student->is_approved = false;
+            $student->save();
+        }
+        return back()->with('success', 'تم رفض حساب الطالب ' . $student->name . '.');
+    }
+
+    public function createLesson()
+    {
+        $this->ensureTeacher();
+        return view('hub.add-lesson', $this->buildTeacherPortalData(auth()->id()));
+    }
+
+    public function storeLesson(Request $request)
+    {
+        return $this->storeTeacherLesson($request);
+    }
+
+    public function createAssignment()
+    {
+        $this->ensureTeacher();
+        return view('hub.add-assignment', $this->buildTeacherPortalData(auth()->id()));
+    }
+
+    public function storeAssignment(Request $request)
+    {
+        return $this->storeTeacherAssignment($request);
+    }
+
+    protected function normalizeStage(?string $stage): string
+    {
+        $s = strtolower(trim((string) $stage));
+        if ($s === '') {
+            return '';
+        }
+        if (preg_match('/^([1-3])_(sec|prep)$/', $s, $m)) {
+            return $m[2] . '_' . $m[1];
+        }
+        return $s;
+    }
+
+    protected function buildTeacherPortalData(int $teacherId): array
+    {
+        $students = Schema::hasTable('users')
+            ? User::where('role', 'student')->orderByDesc('id')->get()
+            : collect();
+
+        $lessons = Schema::hasTable('lessons')
+            ? Lesson::orderByDesc('id')->get()
+            : collect();
+
+        $assignments = Schema::hasTable('assignments')
+            ? Assignment::orderByDesc('id')->get()
+            : collect();
+
+        $submissions = Schema::hasTable('submissions')
+            ? Submission::with(['student', 'assignment'])->orderByDesc('id')->get()
+            : collect();
+
+        $attendances = Schema::hasTable('attendances')
+            ? DB::table('attendances')->orderByDesc('id')->limit(50)->get()
+            : collect();
+
+        $paymentProofs = Schema::hasTable('payment_proofs')
+            ? DB::table('payment_proofs')->orderByDesc('id')->get()
+            : collect();
+
+        $topbarNotifications = Schema::hasTable('platform_notifications')
+            ? DB::table('platform_notifications')->where('user_id', $teacherId)->orderByDesc('id')->limit(20)->get()
+            : collect(session()->get("hub_notifications_{$teacherId}", []));
+
+        $unreadNotificationsCount = $topbarNotifications->filter(fn ($n) => empty(data_get($n, 'read_at')))->count();
+
+        return [
+            'students' => $students,
+            'approvedStudentsCount' => $students->filter(fn ($s) => (bool) ($s->is_approved ?? true))->count(),
+            'pendingStudentsCount' => $students->filter(fn ($s) => !((bool) ($s->is_approved ?? true)))->count(),
+            'lessons' => $lessons,
+            'assignments' => $assignments,
+            'submissions' => $submissions,
+            'attendances' => $attendances,
+            'paymentProofs' => $paymentProofs,
+            'topbarNotifications' => $topbarNotifications,
+            'unreadNotificationsCount' => $unreadNotificationsCount,
+        ];
+    }
+
+    protected function buildStudentPortalData(int $studentId): array
+    {
+        $student = User::find($studentId);
+        $stage = trim((string) ($student->educational_stage ?? ''));
+        $normStage = $this->normalizeStage($stage);
+
+        $lessonsQuery = Schema::hasTable('lessons') ? Lesson::orderByDesc('id') : null;
+        $lessons = $lessonsQuery ? $lessonsQuery->get() : collect();
+        if ($normStage !== '' && Schema::hasColumn('lessons', 'educational_stage')) {
+            $filtered = $lessons->filter(function ($l) use ($normStage) {
+                $ls = $this->normalizeStage($l->educational_stage ?? '');
+                return $ls === '' || $ls === $normStage;
+            });
+            if ($filtered->isNotEmpty()) {
+                $lessons = $filtered->values();
+            }
+        }
+
+        $assignmentsQuery = Schema::hasTable('assignments') ? Assignment::orderByDesc('id') : null;
+        $assignments = $assignmentsQuery ? $assignmentsQuery->get() : collect();
+        if ($normStage !== '' && Schema::hasColumn('assignments', 'educational_stage')) {
+            $filtered = $assignments->filter(function ($a) use ($normStage) {
+                $as = $this->normalizeStage($a->educational_stage ?? '');
+                return $as === '' || $as === $normStage;
+            });
+            if ($filtered->isNotEmpty()) {
+                $assignments = $filtered->values();
+            }
+        }
+
+        $submissions = Schema::hasTable('submissions')
+            ? Submission::where('student_id', $studentId)->orderByDesc('id')->get()
+            : collect();
+
+        $attendanceRecords = Schema::hasTable('attendances')
+            ? DB::table('attendances')->where('student_id', $studentId)->orderByDesc('id')->get()
+            : collect();
+
+        $paymentProofs = Schema::hasTable('payment_proofs')
+            ? DB::table('payment_proofs')->where('student_id', $studentId)->orderByDesc('id')->get()
+            : collect();
+
+        $watchedMap = session()->get("watched_lessons_{$studentId}", []);
+        if (Schema::hasTable('lesson_views')) {
+            foreach (DB::table('lesson_views')->where('student_id', $studentId)->get() as $row) {
+                $watchedMap[(string) $row->lesson_id] = (string) $row->watched_at;
+            }
+        }
+
+        $videos = $lessons->map(function ($lesson) use ($watchedMap) {
+            $id = (string) $lesson->id;
+            $rawPath = data_get($lesson, 'video_path') ?: data_get($lesson, 'file_path') ?: data_get($lesson, 'video_url');
+            $videoUrl = null;
+            if (!empty($rawPath)) {
+                $clean = ltrim(str_replace(['public/', 'storage/'], '', (string) $rawPath), '/');
+                $videoUrl = str_starts_with((string) $rawPath, 'http') ? $rawPath : Storage::url($clean);
+            }
+            $watchedAt = $watchedMap[$id] ?? null;
+
+            return [
+                'id' => $lesson->id,
+                'title' => $lesson->title,
+                'course_name' => $lesson->course_name ?? 'الدورة التعليمية الرئيسية',
+                'duration' => $lesson->duration ?? '',
+                'description' => $lesson->description ?? '',
+                'video_url' => $videoUrl,
+                'is_watched' => !empty($watchedAt),
+                'watched_at' => $watchedAt,
+            ];
+        });
+
+        $evaluations = $submissions->map(function ($sub) {
+            $score = $sub->score ?? $sub->grade ?? null;
+            $maxScore = (float) ($sub->max_score ?? 20);
+            $isGraded = $score !== null && $score !== '';
+            $pct = ($isGraded && $maxScore > 0) ? (((float) $score / $maxScore) * 100) : null;
+
+            $rating = 'قيد التقييم';
+            if ($pct !== null) {
+                $rating = match (true) {
+                    $pct >= 90 => 'ممتاز',
+                    $pct >= 80 => 'جيد جداً',
+                    $pct >= 65 => 'جيد',
+                    $pct >= 50 => 'مقبول',
+                    default => 'ضعيف',
+                };
+            }
+
+            return [
+                'title' => $sub->title ?? ('تاسك #' . ($sub->assignment_id ?? $sub->id)),
+                'date' => $sub->submitted_at ? Carbon::parse($sub->submitted_at)->format('Y-m-d') : '',
+                'feedback' => $sub->feedback ?? $sub->notes ?? '-',
+                'related_to' => 'الدورة التعليمية الرئيسية',
+                'score' => $isGraded ? $score : '—',
+                'max_score' => $maxScore,
+                'rating' => $rating,
+                'is_graded' => $isGraded,
+                'percent' => $pct,
+            ];
+        });
+
+        $gradedItems = $evaluations->filter(fn ($e) => $e['is_graded'] && $e['percent'] !== null);
+        $avgPercent = $gradedItems->isNotEmpty() ? round($gradedItems->avg('percent'), 1) : 0;
+        $overallRating = $gradedItems->isEmpty()
+            ? 'لا يوجد تقييم بعد'
+            : match (true) {
+                $avgPercent >= 90 => 'ممتاز',
+                $avgPercent >= 80 => 'جيد جداً',
+                $avgPercent >= 65 => 'جيد',
+                $avgPercent >= 50 => 'مقبول',
+                default => 'ضعيف',
+            };
+
+        $presentCount = $attendanceRecords->filter(fn ($r) => in_array(strtolower(trim((string) ($r->status ?? ''))), ['حاضر', 'present'], true))->count();
+        $absentCount = $attendanceRecords->filter(fn ($r) => in_array(strtolower(trim((string) ($r->status ?? ''))), ['غائب', 'absent'], true))->count();
+
+        return [
+            'lessons' => $lessons,
+            'videos' => $videos,
+            'assignments' => $assignments,
+            'submissions' => $submissions,
+            'evaluations' => $evaluations,
+            'attendanceRecords' => $attendanceRecords,
+            'studentPaymentProofs' => $paymentProofs,
+            'improvementTasks' => [],
+            'improvementSubmissions' => session()->get("improvement_submissions_{$studentId}", []),
+            'watchedLessonsCount' => $videos->where('is_watched', true)->count(),
+            'completedSubmissionsCount' => $submissions->count(),
+            'avgPercent' => $avgPercent,
+            'overallRating' => $overallRating,
+            'presentCount' => $presentCount,
+            'absentCount' => $absentCount,
+            'studentStageLabel' => $stage !== '' ? $stage : 'غير محدد',
+        ];
+    }
+
+    protected function ensureStudent(): void
+    {
+        abort_unless((auth()->user()->role ?? null) === 'student', 403);
+    }
+
+    protected function ensureTeacher(): void
+    {
+        abort_unless(in_array(auth()->user()->role ?? null, ['teacher', 'admin'], true), 403);
+    }
+
+    protected function ensureStudentMatchesSelectedStage($user)
+    {
+        return null;
+    }
+
+    protected function resolveSafeSubmissionStatus(): string
+    {
+        return 'submitted';
+    }
+
+    protected function resolveGradedStatus(): string
+    {
+        return 'graded';
+    }
+
+    protected function resolveLinkedParentIds(int $studentId): array
+    {
+        if (!Schema::hasTable('users')) {
+            return [];
+        }
+
+        $query = User::where('role', 'parent');
+        if (Schema::hasColumn('users', 'child_id')) {
+            return $query->where('child_id', $studentId)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        }
+        if (Schema::hasColumn('users', 'student_id')) {
+            return $query->where('student_id', $studentId)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        }
+
+        return [];
+    }
+
+    protected function pushNotification(int $userId, string $title, string $message, string $type = 'info', ?string $url = null): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+
+        if (Schema::hasTable('platform_notifications')) {
+            $row = [
+                'user_id' => $userId,
+                'title' => $title,
+                'message' => $message,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ];
+            if (Schema::hasColumn('platform_notifications', 'type')) {
+                $row['type'] = $type;
+            }
+            if (Schema::hasColumn('platform_notifications', 'url')) {
+                $row['url'] = $url;
+            }
+            DB::table('platform_notifications')->insert($row);
+            return;
+        }
+
+        $list = session()->get("hub_notifications_{$userId}", []);
+        array_unshift($list, [
+            'id' => uniqid('notif_', true),
+            'title' => $title,
+            'message' => $message,
+            'read_at' => null,
+            'created_at' => now()->format('Y-m-d H:i'),
+        ]);
+        session()->put("hub_notifications_{$userId}", array_slice($list, 0, 25));
+    }
+
+    protected function notifyTeachers(string $title, string $message, string $type = 'info', ?string $url = null): void
+    {
+        if (!Schema::hasTable('users')) {
+            return;
+        }
+
+        $teacherIds = User::whereIn('role', ['teacher', 'admin'])->pluck('id');
+        foreach ($teacherIds as $id) {
+            $this->pushNotification((int) $id, $title, $message, $type, $url);
+        }
+    }
+
+    protected function notifyApprovedStudents(string $title, string $message, string $type = 'info', ?string $url = null, ?string $stage = null): void
+    {
+        if (!Schema::hasTable('users')) {
+            return;
+        }
+
+        $query = User::where('role', 'student');
+        if (Schema::hasColumn('users', 'is_approved')) {
+            $query->where('is_approved', true);
+        }
+
+        $students = $query->get(['id', 'educational_stage']);
+        $normTargetStage = $stage !== null && $stage !== '' ? $this->normalizeStage($stage) : '';
+
+        foreach ($students as $student) {
+            if ($normTargetStage !== '' && Schema::hasColumn('users', 'educational_stage')) {
+                $studentStage = $this->normalizeStage($student->educational_stage ?? '');
+                if ($studentStage !== '' && $studentStage !== $normTargetStage) {
+                    continue;
+                }
+            }
+            $this->pushNotification((int) $student->id, $title, $message, $type, $url);
+        }
+    }
+}
